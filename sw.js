@@ -1,4 +1,4 @@
-const VERSION = "27370df388ed";
+const VERSION = "13c4e7119e6e";
 const CACHE = "uzhm-" + VERSION;
 const ASSETS = [
   "./",
