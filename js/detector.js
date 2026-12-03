@@ -1,11 +1,9 @@
-// detector.js -- MediaPipe Tasks (PoseLandmarker + HandLandmarker), ті самі моделі й пороги,
-// що й у landmark_extractor.py. Кадр вписується в квадрат (з полями), як кліпи датасету 510x510.
-
 import { FilesetResolver, HandLandmarker, PoseLandmarker } from "../vendor/mediapipe/vision_bundle.mjs";
 import { detectionsToRow } from "./features.js";
 
 const BASE = new URL("../", import.meta.url).href;
-const SIDE = 512; // сторона квадрата для детекторів
+const SIDE = 512;
+const SLOW_MS = 30, FAST_MS = 15;
 
 async function createBoth(fileset, delegate) {
   const hand = await HandLandmarker.createFromOptions(fileset, {
@@ -28,7 +26,6 @@ async function createBoth(fileset, delegate) {
 export class Detector {
   static async create() {
     const fileset = await FilesetResolver.forVisionTasks(BASE + "vendor/mediapipe/wasm");
-    // ?cpu у адресі -- примусово CPU (на випадок проблем із GPU телефона)
     const forceCpu = new URLSearchParams(location.search).has("cpu");
     let delegate = forceCpu ? "CPU" : "GPU", models;
     try {
@@ -47,12 +44,14 @@ export class Detector {
     this.pose = models.pose;
     this.delegate = delegate;
     this.ts = 0;
+    this.poseEvery = 1;
+    this.ema = 0;
+    this.reset();
     this.canvas = document.createElement("canvas");
     this.canvas.width = this.canvas.height = SIDE;
     this.ctx = this.canvas.getContext("2d", { willReadFrequently: false });
   }
 
-  /** Вписати кадр у квадрат з чорними полями (без обрізання) і повернути canvas. */
   frameToSquare(source, w, h) {
     const ctx = this.ctx;
     ctx.fillStyle = "#000";
@@ -61,6 +60,11 @@ export class Detector {
     const dw = w * s, dh = h * s;
     ctx.drawImage(source, (SIDE - dw) / 2, (SIDE - dh) / 2, dw, dh);
     return this.canvas;
+  }
+
+  reset() {
+    this.frame = 0;
+    this.lastPose = undefined;
   }
 
   async _fallbackToCpu() {
@@ -72,22 +76,26 @@ export class Detector {
     return true;
   }
 
-  /**
-   * Детекція на одному кадрі. Повертає { row (225), pose, hands } у координатах квадрата.
-   * Мітки часу для режиму VIDEO мають строго зростати -- навіть між різними записами.
-   */
   async detect(source, w, h) {
+    const t0 = performance.now();
     const img = this.frameToSquare(source, w, h);
-    this.ts = Math.max(this.ts + 1, Math.round(performance.now()));
-    let pr, hr;
+    this.ts = Math.max(this.ts + 1, Math.round(t0));
+    const doPose = this.poseEvery === 1 || this.lastPose === undefined || this.frame % 2 === 0;
+    let pr = null, hr;
     try {
-      pr = this.pose.detectForVideo(img, this.ts);
+      if (doPose) pr = this.pose.detectForVideo(img, this.ts);
       hr = this.hand.detectForVideo(img, this.ts);
     } catch (e) {
       if (await this._fallbackToCpu()) return this.detect(source, w, h);
       throw e;
     }
-    const pose = pr.landmarks && pr.landmarks.length ? pr.landmarks[0] : null;
+    this.frame++;
+    const pose = doPose ? (pr.landmarks && pr.landmarks.length ? pr.landmarks[0] : null) : this.lastPose;
+    if (doPose) this.lastPose = pose;
+    const dt = performance.now() - t0;
+    this.ema = this.ema ? 0.9 * this.ema + 0.1 * dt : dt;
+    if (this.poseEvery === 1 && this.ema > SLOW_MS) this.poseEvery = 2;
+    else if (this.poseEvery === 2 && this.ema < FAST_MS) this.poseEvery = 1;
     const hands = (hr.landmarks || []).map((lms, i) => ({
       landmarks: lms,
       label: hr.handedness?.[i]?.[0]?.categoryName ?? null,
@@ -95,10 +103,6 @@ export class Detector {
     return { row: detectionsToRow(pose, hands), pose, hands };
   }
 }
-
-// ---------------------------------------------------------------------------
-// Малювання скелета поверх кадру
-// ---------------------------------------------------------------------------
 
 const POSE_EDGES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [0, 2], [0, 5]];
 const HAND_EDGES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12],
@@ -119,7 +123,6 @@ export function drawSkeleton(ctx, side, det) {
     for (const p of pts) { ctx.beginPath(); ctx.arc(p.x * side, p.y * side, r, 0, 2 * Math.PI); ctx.fill(); }
   };
   if (det.pose) line(det.pose, POSE_EDGES, "rgba(255,255,255,0.75)", 3);
-  // Колір за слотом датасету (ліва/права рука людини), а не за міткою детектора
   const leftPresent = det.row[33 * 3 + 2] > 0;
   for (const h of det.hands) {
     const isLeft = leftPresent && Math.abs(h.landmarks[0].x - det.row[33 * 3]) < 1e-6 && Math.abs(h.landmarks[0].y - det.row[33 * 3 + 1]) < 1e-6;

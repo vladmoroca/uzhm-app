@@ -1,10 +1,7 @@
-// Service worker: кешує весь застосунок і моделі, щоб він працював без інтернету.
-// Файл sw.js генерує build.py із sw.template.js -- редагуйте шаблон.
-const VERSION = "3824937314b4";
+const VERSION = "27370df388ed";
 const CACHE = "uzhm-" + VERSION;
 const ASSETS = [
   "./",
-  "./README.md",
   "./css/app.css",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
@@ -21,8 +18,6 @@ const ASSETS = [
   "./vendor/mediapipe/vision_bundle.mjs",
   "./vendor/mediapipe/wasm/vision_wasm_internal.js",
   "./vendor/mediapipe/wasm/vision_wasm_internal.wasm",
-  "./vendor/mediapipe/wasm/vision_wasm_nosimd_internal.js",
-  "./vendor/mediapipe/wasm/vision_wasm_nosimd_internal.wasm",
   "./vendor/ort/ort-wasm-simd-threaded.mjs",
   "./vendor/ort/ort-wasm-simd-threaded.wasm",
   "./vendor/ort/ort.wasm.min.mjs"
@@ -41,5 +36,8 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.pathname.includes("/api/") || url.origin !== location.origin) return;
-  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request)));
+  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request).then((r) => {
+    if (r.ok && r.type === "basic") { const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
+    return r;
+  })));
 });

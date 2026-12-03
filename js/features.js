@@ -1,40 +1,22 @@
-// features.js -- перенесений на JavaScript конвеєр ознак з Python-частини диплома.
-//
-// Кадр у форматі датасету USL-Suspilne (MediaPipe Holistic, 225 чисел):
-//   тіло 33 x (x, y, visibility) | ліва рука 21 x (x, y, 1/0) | права рука 21 x (x, y, 1/0)
-// -> статика кешу (174)        = usl_dataset.holistic_to_landmarks + frame_features.build_frame_vector
-// -> заповнення пропусків рук  = sign_data.fill_hand_gaps
-// -> ознаки моделі v2 (243)    = sign_data.to_model_features
-// -> нормалізація              = sign_data.normalize_features
-//
-// Будь-яка зміна тут має збігатися з Python: tests/parity.mjs порівнює результат
-// із sign_data.py на реальних кліпах датасету.
-
 export const ROW_DIM = 225;
 export const STATIC_DIM = 174;
 export const FEAT_DIM = 243;
 export const FPS = 30;
 
 const RELEVANT_POSE_INDICES = [0, 2, 5, 11, 12, 13, 14, 15, 16];
-const CROP = 510; // кадр датасету 510x510; для квадратного кадру важливе лише співвідношення сторін
+const CROP = 510;
 const POSE_PRESENCE_CONFIDENCE = 0.5;
 const FINGERTIPS = [4, 8, 12, 16, 20];
 const MAX_GAP = 4;
 
-// Розкладка статики (174): поза 9x3 | ліва 21x3 | права 21x3 | форма Л 9 | форма П 9 | прапорці Л, П, поза
 const S_POSE = 0, S_LH = 27, S_RH = 90, S_SH_L = 153, S_SH_R = 162, F_L = 171, F_R = 172, F_P = 173;
 const HAND_DIM = 51, STATIC2 = 123, MOTION2 = 120;
-
-// ---------------------------------------------------------------------------
-// 225 -> 174
-// ---------------------------------------------------------------------------
 
 function norm3(ax, ay, az, bx, by, bz) {
   const dx = ax - bx, dy = ay - by, dz = az - bz;
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-// pose: Float64Array(9*4) x,y,z,vis; hand: Float64Array(21*3)
 function assessPose(pose, left, right, lp, rp) {
   const shoulderConf = Math.min(pose[3 * 4 + 3], pose[4 * 4 + 3]);
   if (!(shoulderConf > POSE_PRESENCE_CONFIDENCE)) return false;
@@ -58,8 +40,8 @@ function assessPose(pose, left, right, lp, rp) {
   return true;
 }
 
-function handShape(h) { // h: нормалізована рука 21x3
-  const palm0 = norm3(h[6], h[7], h[8], h[51], h[52], h[53]); // MCP 2 і 17
+function handShape(h) {
+  const palm0 = norm3(h[6], h[7], h[8], h[51], h[52], h[53]);
   const palm = palm0 > 1e-6 ? palm0 : 1.0;
   const out = new Float64Array(9);
   for (let i = 0; i < 5; i++) {
@@ -81,7 +63,6 @@ function standaloneHand(hand) {
   return out;
 }
 
-/** Один кадр (225) -> статичний вектор (174). */
 export function rowToStatic(row) {
   const pose = new Float64Array(36);
   RELEVANT_POSE_INDICES.forEach((idx, i) => {
@@ -130,10 +111,6 @@ export function rowToStatic(row) {
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Пропуски рук (sign_data.fill_hand_gaps)
-// ---------------------------------------------------------------------------
-
 export function fillHandGaps(stat, maxGap = MAX_GAP) {
   const T = stat.length;
   const out = stat.map((r) => Float32Array.from(r));
@@ -162,10 +139,6 @@ export function fillHandGaps(stat, maxGap = MAX_GAP) {
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// 174 -> 243 (sign_data.to_model_features) і нормалізація
-// ---------------------------------------------------------------------------
-
 function handBlock(r, c0, sh0, flag, poseOk, feat, valid, off) {
   const present = r[flag] > 0.5;
   const wx = r[c0], wy = r[c0 + 1];
@@ -186,10 +159,6 @@ function handBlock(r, c0, sh0, flag, poseOk, feat, valid, off) {
   }
 }
 
-/**
- * Статика (T x 174) -> ознаки моделі ДО нормалізації: { f: Float32Array(T*243), v: Uint8Array(T*243) }
- * (v -- достовірність значення, як valid у sign_data.to_model_features).
- */
 export function staticToRaw(stat) {
   const T = stat.length;
   const st = [], stv = [];
@@ -220,7 +189,6 @@ export function staticToRaw(stat) {
   return { f: out, v: valid, T };
 }
 
-/** Нормалізація (sign_data.normalize_features): (x - mean) / std, невідомі значення -> 0, обрізання +-10. */
 export function normalizeRaw(raw, mean, std) {
   const out = new Float32Array(raw.f.length);
   for (let i = 0; i < out.length; i++) {
@@ -230,84 +198,12 @@ export function normalizeRaw(raw, mean, std) {
   return out;
 }
 
-/** Статика (T x 174) -> нормалізовані ознаки моделі, Float32Array(T*243). */
-export function staticToModelInput(stat, cfg) {
-  return normalizeRaw(staticToRaw(stat), cfg.mean, cfg.std);
-}
-
-/** Кадри 225 -> ознаки до нормалізації (з заповненням коротких пропусків рук). */
 export function rowsToRaw(rows) {
   return staticToRaw(fillHandGaps(rows.map(rowToStatic)));
 }
 
-/**
- * Підлаштування під людину (sign_data.adapted_stats): накопичує статистику ознак
- * кадрів поточного сеансу і дає середнє/std, "підтягнуті" до загальних (k кадрів).
- */
-export class PersonAdapter {
-  constructor(cfg) {
-    this.cfg = cfg;
-    this.reset();
-  }
-  reset() {
-    this.n = new Float64Array(FEAT_DIM);
-    this.s = new Float64Array(FEAT_DIM);
-    this.ss = new Float64Array(FEAT_DIM);
-    this.frames = 0;
-  }
-  /** Додати кадри raw (лише з кадру from, щоб у режимі наживо не рахувати кадр двічі). */
-  add(raw, from = 0) {
-    for (let t = from; t < raw.T; t++) {
-      const o = t * FEAT_DIM;
-      for (let j = 0; j < FEAT_DIM; j++) {
-        if (!raw.v[o + j]) continue;
-        const x = raw.f[o + j];
-        this.n[j] += 1; this.s[j] += x; this.ss[j] += x * x;
-      }
-    }
-    this.frames += Math.max(0, raw.T - from);
-  }
-  stats() {
-    const { mean: mg, std: sg, live } = this.cfg;
-    const k = this.cfg.adapt?.k ?? 300, floor = this.cfg.adapt?.floor ?? 0.25;
-    const mean = new Float32Array(FEAT_DIM), std = new Float32Array(FEAT_DIM);
-    for (let j = 0; j < FEAT_DIM; j++) {
-      if (!live[j]) { mean[j] = 0; std[j] = 1; continue; }
-      const m = (this.s[j] + k * mg[j]) / (this.n[j] + k);
-      const v = (this.ss[j] + k * (sg[j] * sg[j] + mg[j] * mg[j])) / (this.n[j] + k) - m * m;
-      mean[j] = m;
-      std[j] = Math.max(Math.sqrt(Math.max(v, 0)), floor * sg[j]);
-    }
-    return { mean, std };
-  }
-  /** Суми для сервера (той рахує статистику сам, з k своєї моделі). */
-  sums() {
-    const out = new Float64Array(3 * FEAT_DIM);
-    out.set(this.n, 0); out.set(this.s, FEAT_DIM); out.set(this.ss, 2 * FEAT_DIM);
-    return out;
-  }
-}
-
 function clip(x) { return x > 10 ? 10 : x < -10 ? -10 : x; }
 
-/** Повний шлях: кадри 225 (30 fps) -> вхід моделі. */
-export function rowsToModelInput(rows, cfg) {
-  return staticToModelInput(fillHandGaps(rows.map(rowToStatic)), cfg);
-}
-
-// ---------------------------------------------------------------------------
-// Живі детекції -> кадри датасету
-// ---------------------------------------------------------------------------
-
-/**
- * Результат MediaPipe Tasks (PoseLandmarker + HandLandmarker) для квадратного кадру
- * -> рядок 225 у форматі датасету.
- *
- * У датасеті "ліва рука" -- це ліва рука самої людини, її зап'ястя збігається з
- * точкою пози 15 (перевірено на кліпах датасету: 4193 проти 111). Мітки handedness
- * від HandLandmarker для недзеркального кадру ненадійні, тому руку прив'язуємо
- * до найближчого зап'ястя пози; мітку беремо лише коли пози немає.
- */
 export function detectionsToRow(poseLms, hands) {
   const row = new Float32Array(ROW_DIM);
   if (poseLms) {
@@ -330,7 +226,7 @@ export function detectionsToRow(poseLms, hands) {
   return row;
 }
 
-export const LABEL_FOR_LEFT_SLOT = "Left"; // перевірено tests/tasks_vs_dataset.mjs: слот "ліва" датасету = мітка "Left" (500 проти 15)
+const LABEL_FOR_LEFT_SLOT = "Left";
 
 function assignHands(poseLms, hands) {
   if (!hands || hands.length === 0) return [];
@@ -355,13 +251,6 @@ function assignHands(poseLms, hands) {
   return out;
 }
 
-/**
- * Кадри з довільними моментами часу (мс) -> рівномірні 30 кадрів/с, як у датасеті.
- * Рух (різниця сусідніх кадрів) залежить від частоти кадрів, тож без цього модель
- * бачила б на телефоні "повільніші" чи "різкіші" жести, ніж у навчанні.
- * Координати інтерполюємо лінійно, якщо частина (тіло/рука) є в обох сусідніх
- * кадрах, інакше беремо найближчий кадр.
- */
 export function resampleTo30fps(samples) {
   if (samples.length === 0) return [];
   const t0 = samples[0].t, t1 = samples[samples.length - 1].t;

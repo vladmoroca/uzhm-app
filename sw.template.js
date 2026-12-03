@@ -1,5 +1,3 @@
-// Service worker: кешує весь застосунок і моделі, щоб він працював без інтернету.
-// Файл sw.js генерує build.py із sw.template.js -- редагуйте шаблон.
 const VERSION = "__VERSION__";
 const CACHE = "uzhm-" + VERSION;
 const ASSETS = [
@@ -20,5 +18,8 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== "GET" || url.pathname.includes("/api/") || url.origin !== location.origin) return;
-  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request)));
+  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request).then((r) => {
+    if (r.ok && r.type === "basic") { const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); }
+    return r;
+  })));
 });

@@ -101,9 +101,6 @@ details summary { cursor: pointer; color: var(--muted); font-size: 14px; margin-
 .seg button { border: 0; background: transparent; color: var(--muted); padding: 9px 6px; border-radius: 9px; font-weight: 600; }
 .seg button.on { background: var(--accent); color: var(--accent-text); }
 .note.cam { margin: 0; }
-.calib { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; color: var(--muted);
-  background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; }
-.link { border: 0; background: transparent; color: var(--accent); font-weight: 600; padding: 4px 0; white-space: nowrap; }
 .card.live { border-color: var(--accent); }
 .caption { font-size: 22px; line-height: 1.35; margin: 6px 0 0; min-height: 1.4em; overflow-wrap: anywhere; }
 .caption .w { margin-right: 0; }

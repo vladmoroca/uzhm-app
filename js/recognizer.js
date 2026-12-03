@@ -1,14 +1,12 @@
-// recognizer.js -- детектор ключових слів (ONNX) на телефоні + запит до сервера (онлайн-режим).
-
 import * as ort from "../vendor/ort/ort.wasm.min.mjs";
-import { FEAT_DIM, rowsToRaw, normalizeRaw } from "./features.js";
+import { FEAT_DIM, normalizeRaw } from "./features.js";
 
 const BASE = new URL("../", import.meta.url).href;
 ort.env.wasm.wasmPaths = BASE + "vendor/ort/";
 ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
 
-export const MIN_FRAMES = 15;   // коротше 0.5 с -- не жест
-export const MAX_FRAMES = 1800; // 60 с при 30 кадрах/с
+export const MIN_FRAMES = 15;
+export const MAX_FRAMES = 1800;
 
 export class Recognizer {
   static async create() {
@@ -25,30 +23,13 @@ export class Recognizer {
     this.session = session;
   }
 
-  /** Чи навчена модель з підлаштуванням під людину (тоді нормалізуємо статистикою сеансу). */
-  get adapts() { return !!this.cfg.adapt; }
-
-  /** Ознаки до нормалізації -> ймовірність кожного слова словника. */
-  async predictRaw(raw, adapter = null) {
-    const { mean, std } = this.adapts && adapter ? adapter.stats() : this.cfg;
-    const feats = normalizeRaw(raw, mean, std);
+  async predictRaw(raw) {
+    const feats = normalizeRaw(raw, this.cfg.mean, this.cfg.std);
     const out = await this.session.run({ feats: new ort.Tensor("float32", feats, [1, raw.T, FEAT_DIM]) });
     return Array.from(out.probs.data);
   }
-
-  /** Кадри 225 (30 кадрів/с) -> ймовірності; кадри додаються до статистики людини (adapter). */
-  async predict(rows, adapter = null) {
-    const raw = rowsToRaw(rows);
-    if (adapter) adapter.add(raw);
-    return this.predictRaw(raw, adapter);
-  }
-
-  summarize(probs, sure = this.cfg.threshold_sure, maybe = this.cfg.threshold_maybe) {
-    return summarize(this.cfg.vocab, probs, sure, maybe);
-  }
 }
 
-/** Ймовірності -> впевнені / можливі слова і top-10 для деталей. */
 export function summarize(vocab, probs, sure, maybe) {
   const ranked = probs.map((p, i) => ({ word: vocab[i], p })).sort((a, b) => b.p - a.p);
   return {
@@ -57,10 +38,6 @@ export function summarize(vocab, probs, sure, maybe) {
     top: ranked.slice(0, 10),
   };
 }
-
-// ---------------------------------------------------------------------------
-// Онлайн-режим
-// ---------------------------------------------------------------------------
 
 function toBase64(typed) {
   const bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
@@ -75,20 +52,24 @@ function rowsToBase64(rows) {
   return toBase64(buf);
 }
 
+const ROW_SCALE = 1e-4;
+
+async function rowsToCompact(rows) {
+  if (typeof CompressionStream === "undefined") return null;
+  const buf = new Int16Array(rows.length * rows[0].length);
+  let k = 0;
+  for (const r of rows) for (const v of r) buf[k++] = Math.max(-32767, Math.min(32767, Math.round(v / ROW_SCALE)));
+  const gz = new Blob([buf]).stream().pipeThrough(new CompressionStream("gzip"));
+  return toBase64(new Uint8Array(await new Response(gz).arrayBuffer()));
+}
+
 export function serverBase(setting) {
   const s = (setting || "").trim().replace(/\/+$/, "");
   return s || new URL(".", location.href).href.replace(/\/+$/, "");
 }
 
-// Безкоштовний ngrok показує браузерам сторінку-попередження замість відповіді сервера;
-// цей заголовок її прибирає (іншим тунелям і самому серверу він не заважає).
 const NGROK = { "ngrok-skip-browser-warning": "1" };
 
-/** Запит до сервера двома способами.
- *  1) "простий" запит (без власних заголовків, тіло text/plain): браузер не робить попередньої
- *     CORS-перевірки (OPTIONS), яку тунель може перехопити своєю сторінкою;
- *  2) якщо у відповідь прийшло не JSON (сторінка-попередження ngrok) або запит не пройшов --
- *     той самий запит із заголовком, що вимикає сторінку-попередження. */
 async function apiFetch(url, opts) {
   let firstErr = null;
   try {
@@ -111,14 +92,15 @@ export async function serverHealth(base, timeoutMs = 6000) {
   return r.json();
 }
 
-/** Надіслати кадри (не відео!) на сервер: ансамбль моделей + складання речення. */
-export async function recognizeOnline(base, rows, thresholds, adapter = null, timeoutMs = 90000) {
-  const body = { rows_b64: rowsToBase64(rows), n: rows.length, dim: rows[0].length, fps: 30, ...thresholds };
-  // статистика людини за сеанс (суми n, s, ss) -- сервер сам застосує її, якщо його модель з підлаштуванням
-  if (adapter && adapter.frames > 0) body.adapt_sums_b64 = toBase64(adapter.sums());
+export async function recognizeOnline(base, rows, thresholds, timeoutMs = 90000) {
+  const body = { n: rows.length, dim: rows[0].length, fps: 30, ...thresholds };
+  let compact = null;
+  try { compact = await rowsToCompact(rows); } catch { compact = null; }
+  if (compact) Object.assign(body, { rows_i16gz_b64: compact, scale: ROW_SCALE });
+  else body.rows_b64 = rowsToBase64(rows);
   const r = await apiFetch(base + "/api/recognize", {
     method: "POST",
-    headers: { "Content-Type": "text/plain;charset=UTF-8" },  // JSON, але як text/plain -- без CORS-перевірки
+    headers: { "Content-Type": "text/plain;charset=UTF-8" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });

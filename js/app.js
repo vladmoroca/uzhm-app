@@ -1,8 +1,5 @@
-// app.js -- інтерфейс: камера / відео з галереї -> точки MediaPipe -> слова.
-// Два способи: "Запис речення" (записати й розпізнати) і "Наживо" (ковзне вікно 4 с щосекунди).
-
 import { Detector, drawSkeleton } from "./detector.js";
-import { resampleTo30fps, rowsToRaw, PersonAdapter } from "./features.js";
+import { resampleTo30fps, rowsToRaw } from "./features.js";
 import { Recognizer, MIN_FRAMES, MAX_FRAMES, summarize, serverBase, serverHealth, recognizeOnline } from "./recognizer.js";
 
 const $ = (id) => document.getElementById(id);
@@ -11,21 +8,18 @@ const MAX_RECORD_S = 30;
 const LIVE_WINDOW_MS = 4000, LIVE_HOP_MS = 1000, LIVE_REPEAT_MS = 6000, LIVE_MAX_WORDS = 40;
 
 const state = {
-  detector: null, recognizer: null, adapter: null,
+  detector: null, recognizer: null,
   stream: null, cams: [], camId: null, facing: "user", looping: false,
-  kind: "clip",                       // clip | live
+  kind: "clip",
   recording: false, recStart: 0, samples: [],
-  live: null,                         // {samples, lastRun, lastAdded, emitted, words, running}
+  live: null,
   busy: false, mode: "offline", history: [],
+  loopId: 0, camName: "", fps: { n: 0, since: 0 },
 };
-
-// ---------------------------------------------------------------------------
-// Налаштування (браузерне сховище -- лише зручність; без нього все працює)
-// ---------------------------------------------------------------------------
 
 const store = {
   get(k, d) { try { const v = localStorage.getItem("uzhm." + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem("uzhm." + k, JSON.stringify(v)); } catch { /* приватний режим тощо */ } },
+  set(k, v) { try { localStorage.setItem("uzhm." + k, JSON.stringify(v)); } catch {  } },
 };
 
 function setStatus(text, err = false) {
@@ -49,11 +43,10 @@ function initSettings(cfg) {
   $("sureThr").addEventListener("input", show);
   $("maybeThr").addEventListener("input", show);
   show();
-  // QR-код від start.bat веде на застосунок з ?server=<адреса тунелю>: запам'ятовуємо її і прибираємо з адреси
   const fromLink = new URLSearchParams(location.search).get("server");
   if (fromLink) {
     store.set("server", fromLink.trim());
-    store.set("mode", "online");  // прийшли за посиланням сервера -- одразу онлайн
+    store.set("mode", "online");
     history.replaceState(null, "", location.pathname);
   }
   $("serverUrl").value = store.get("server", "");
@@ -63,30 +56,6 @@ function initSettings(cfg) {
   renderHistory();
 }
 
-// ---------------------------------------------------------------------------
-// Підлаштування під людину
-// ---------------------------------------------------------------------------
-
-function renderCalib() {
-  const box = $("calib");
-  box.classList.toggle("hidden", !state.recognizer?.adapts);
-  if (!state.adapter) return;
-  const s = state.adapter.frames / 30;
-  const k = (state.recognizer?.cfg.adapt?.k ?? 300) / 30;
-  $("calibText").textContent = s < 1 ? "Підлаштування під людину: ще немає даних"
-    : `Підлаштування під людину: ${s.toFixed(0)} с жестів` + (s < k ? " (ще звикає)" : "");
-}
-
-$("btnNewPerson").addEventListener("click", () => {
-  state.adapter?.reset();
-  renderCalib();
-  setStatus("Статистику людини скинуто. Перші 10–20 с жестів модель знову звикатиме.");
-});
-
-// ---------------------------------------------------------------------------
-// Режим офлайн / онлайн і спосіб (запис / наживо)
-// ---------------------------------------------------------------------------
-
 async function checkServer() {
   const base = serverBase($("serverUrl").value);
   const msg = (t, err = false) => { $("serverState").textContent = t; if (state.mode === "online") setStatus(t, err); };
@@ -94,7 +63,7 @@ async function checkServer() {
   try {
     const h = await serverHealth(base);
     msg(`Онлайн: сервер на зв'язку (${h.models} модел${h.models === 1 ? "ь" : "і"} в ансамблі` +
-      (h.llm ? `, речення складає ${h.llm})` : ", без складання речень)"));
+      (h.composer ? `, речення: ${h.composer})` : ", без формування речень)"));
     return true;
   } catch (e) {
     msg(`Сервер ${base} недоступний (${e.message}). Перевірте, що на ПК запущено start.bat, і адресу ` +
@@ -126,10 +95,6 @@ function setKind(kind) {
   $("liveBox").classList.toggle("hidden", kind !== "live");
 }
 
-// ---------------------------------------------------------------------------
-// Камера
-// ---------------------------------------------------------------------------
-
 function camKind(track) {
   const s = track.getSettings ? track.getSettings() : {};
   const label = (track.label || "").toLowerCase();
@@ -141,8 +106,6 @@ function camKind(track) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const CAM_BASE = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } };
 
-/** Спробувати відкрити камеру за списком обмежень. Android часто ще не встиг звільнити
- *  попередню камеру (NotReadableError / AbortError) -- тоді чекаємо і пробуємо ще раз. */
 async function tryOpen(list) {
   let lastErr;
   for (const video of list) {
@@ -159,7 +122,6 @@ async function tryOpen(list) {
   throw lastErr;
 }
 
-/** Камера за напрямком: спершу точний напрямок, потім камери з відповідною назвою, потім будь-яка. */
 function constraintsFor(facing) {
   const want = facing === "environment" ? /back|rear|environment|задн/ : /front|user|перед|facetime/;
   const list = [{ ...CAM_BASE, facingMode: { exact: facing } }];
@@ -177,7 +139,6 @@ async function startCamera(list = null) {
     return false;
   }
   const track = state.stream.getVideoTracks()[0];
-  // Після дозволу браузер показує назви камер -- тепер можна скласти їх список.
   try {
     state.cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
   } catch { state.cams = []; }
@@ -187,9 +148,10 @@ async function startCamera(list = null) {
   store.set("facing", state.facing);
   video.srcObject = state.stream;
   await video.play();
-  view.classList.toggle("mirror", kind === "front"); // дзеркалимо лише показ, не дані
+  view.classList.toggle("mirror", kind === "front");
   const name = kind === "front" ? "фронтальна" : kind === "back" ? "задня" : "камера";
-  $("camInfo").textContent = `Камера: ${name}` + (state.cams.length > 1 ? " — ⟲ щоб змінити" : "");
+  state.camName = `Камера: ${name}` + (state.cams.length > 1 ? " — ⟲ щоб змінити" : "");
+  $("camInfo").textContent = state.camName;
   $("camInfo").classList.remove("hidden");
   $("placeholder").classList.add("hidden");
   $("badges").classList.remove("hidden");
@@ -198,12 +160,18 @@ async function startCamera(list = null) {
   $("btnFlip").disabled = false;
   setStatus("Камера увімкнена. Людину має бути видно від голови до пояса, обидві руки в кадрі.");
   state.looping = true;
-  loop();
+  const id = ++state.loopId;
+  state.detector?.reset();
+  state.fps = { n: 0, since: performance.now() };
+  watchFrames(id);
+  loop(id);
   return true;
 }
 
 function stopCamera() {
   state.looping = false;
+  state.loopId++;
+  camFrame = null;
   if (state.recording) stopRecording(false);
   if (state.live) stopLive();
   if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
@@ -214,13 +182,12 @@ function stopCamera() {
   $("btnFlip").disabled = true;
 }
 
-/** ⟲ -- фронтальна <-> задня. Якщо в цьому напрямку камеру не відкрити, -- будь-яка інша, ніж зараз. */
 async function flipCamera() {
   const was = state.camId;
   const want = state.facing === "user" ? "environment" : "user";
   $("btnFlip").disabled = true;
   stopCamera();
-  await sleep(300); // дати телефону звільнити поточну камеру
+  await sleep(300);
   const others = state.cams.filter((c) => c.deviceId && c.deviceId !== was)
     .map((c) => ({ ...CAM_BASE, deviceId: { exact: c.deviceId } }));
   const ok = await startCamera([...constraintsFor(want), ...others, ...constraintsFor(state.facing)]);
@@ -234,35 +201,65 @@ function setBadges(row) {
   $("bRight").classList.toggle("on", any(54, 21));
 }
 
-async function loop() {
-  if (!state.looping) return;
-  if (!state.busy && state.detector && video.readyState >= 2 && video.videoWidth) {
+let camFrame = null;
+let rvfcAt = 0;
+
+function frameTime(now, meta) {
+  const t = meta.captureTime ?? meta.presentationTime ?? now;
+  return Math.abs(t - performance.now()) < 1000 ? t : now;
+}
+
+function watchFrames(id) {
+  if (!("requestVideoFrameCallback" in HTMLVideoElement.prototype)) return;
+  const tick = (now, meta) => {
+    if (id !== state.loopId) return;
+    camFrame = { t: frameTime(now, meta) };
+    rvfcAt = performance.now();
+    video.requestVideoFrameCallback(tick);
+  };
+  video.requestVideoFrameCallback(tick);
+}
+
+function countFps() {
+  const f = state.fps, now = performance.now();
+  f.n++;
+  if (now - f.since >= 1000) {
+    const pose = state.detector.poseEvery === 2 ? ", поза через кадр" : "";
+    $("camInfo").textContent = `${state.camName} · ${Math.round((f.n * 1000) / (now - f.since))} кадрів/с${pose}`;
+    f.n = 0; f.since = now;
+  }
+}
+
+async function loop(id) {
+  if (!state.looping || id !== state.loopId) return;
+  const byFrames = performance.now() - rvfcAt < 1000;
+  if (!state.busy && state.detector && video.readyState >= 2 && video.videoWidth && (!byFrames || camFrame)) {
+    const t = byFrames ? camFrame.t : performance.now();
+    camFrame = null;
     state.busy = true;
     try {
       const det = await state.detector.detect(video, video.videoWidth, video.videoHeight);
-      vctx.drawImage(state.detector.canvas, 0, 0, view.width, view.height);
-      drawSkeleton(vctx, view.width, det);
-      setBadges(det.row);
-      const t = performance.now();
-      if (state.recording) {
-        state.samples.push({ t, row: det.row });
-        const s = (t - state.recStart) / 1000;
-        $("recTime").textContent = s.toFixed(1) + " с";
-        if (s >= MAX_RECORD_S) stopRecording(true);
+      if (id === state.loopId) {
+        vctx.drawImage(state.detector.canvas, 0, 0, view.width, view.height);
+        drawSkeleton(vctx, view.width, det);
+        setBadges(det.row);
+        countFps();
+        if (state.recording) {
+          state.samples.push({ t, row: det.row });
+          const s = (t - state.recStart) / 1000;
+          $("recTime").textContent = s.toFixed(1) + " с";
+          if (s >= MAX_RECORD_S) stopRecording(true);
+        }
+        if (state.live) liveFrame(t, det.row);
       }
-      if (state.live) liveFrame(t, det.row);
     } catch (e) {
       console.error(e);
       setStatus("Помилка детекції: " + e.message, true);
     }
     state.busy = false;
   }
-  requestAnimationFrame(loop);
+  requestAnimationFrame(() => loop(id));
 }
-
-// ---------------------------------------------------------------------------
-// Запис речення
-// ---------------------------------------------------------------------------
 
 function startRecording() {
   state.samples = [];
@@ -284,12 +281,8 @@ function stopRecording(process = true) {
   if (process) recognize(samples, "камера");
 }
 
-// ---------------------------------------------------------------------------
-// Наживо: кожну секунду розпізнаємо останні 4 с
-// ---------------------------------------------------------------------------
-
 function startLive() {
-  state.live = { samples: [], lastRun: performance.now(), lastAdded: null, emitted: new Map(), words: [], running: false };
+  state.live = { samples: [], lastRun: performance.now(), emitted: new Map(), words: [], running: false };
   $("rec").classList.remove("hidden");
   $("btnRecord").textContent = "Зупинити";
   $("btnRecord").classList.add("recording");
@@ -329,17 +322,11 @@ async function liveStep(now) {
   const rows = resampleTo30fps(win);
   if (rows.length < MIN_FRAMES) return;
   const hands = rows.filter((r) => r[33 * 3 + 2] > 0 || r[54 * 3 + 2] > 0).length;
-  const raw = rowsToRaw(rows);
-  // до статистики людини -- лише кадри, яких ще не було в попередніх вікнах
-  const fresh = live.lastAdded === null ? raw.T : Math.min(raw.T, Math.round(((now - live.lastAdded) / 1000) * 30));
-  live.lastAdded = now;
-  if (hands < rows.length * 0.3) { // рук майже не видно -- людина не жестикулює, не вгадуємо
+  if (hands < rows.length * 0.3) {
     $("liveNow").replaceChildren(emptySpan("рук не видно"));
     return;
   }
-  state.adapter.add(raw, raw.T - fresh);
-  renderCalib();
-  const probs = await state.recognizer.predictRaw(raw, state.adapter);
+  const probs = await state.recognizer.predictRaw(rowsToRaw(rows));
   if (!state.live) return;
   const thr = thresholds();
   const res = summarize(state.recognizer.cfg.vocab, probs, thr.sure, thr.maybe);
@@ -364,7 +351,7 @@ function renderLive(live, res, now) {
     const s = document.createElement("span");
     s.className = "w " + (now - w.t < 2500 ? "new" : "old");
     s.textContent = w.word;
-    cap.append(s, " "); // справжній пробіл: інакше слова зливаються і рядок не переноситься
+    cap.append(s, " ");
   }
   const box = $("liveNow"); box.replaceChildren();
   const cand = [...res.sure, ...res.maybe].slice(0, 4);
@@ -372,17 +359,8 @@ function renderLive(live, res, now) {
   for (const x of cand) box.append(chip(x, res.sure.includes(x) ? "sure" : "maybe"));
 }
 
-// ---------------------------------------------------------------------------
-// Відео з галереї
-// ---------------------------------------------------------------------------
-
 function once(el, ev) { return new Promise((res, rej) => { el.addEventListener(ev, res, { once: true }); el.addEventListener("error", rej, { once: true }); }); }
 
-/** Пройти відео, ВІДТВОРЮЮЧИ його, і детектувати кадри, щойно браузер їх показує
- *  (requestVideoFrameCallback). Раніше ми перескакували до кожного кадру (currentTime), але на
- *  телефоні кожен такий перехід декодує відео від найближчого ключового кадру -- це в рази довше.
- *  Швидкість відтворення підлаштовується під швидкість детекції, щоб не пропускати кадри;
- *  час кожного кадру береться з відео (mediaTime), тож пропуски згладить resampleTo30fps. */
 function scanByPlaying(fv, dur, samples, show) {
   return new Promise((resolve, reject) => {
     let detMs = 40, done = false;
@@ -398,7 +376,6 @@ function scanByPlaying(fv, dur, samples, show) {
         show(det, t);
       } catch (e) { done = true; return reject(e); }
       detMs = 0.8 * detMs + 0.2 * (performance.now() - s0);
-      // ~1 кадр відео на одну детекцію (не швидше за звичайну швидкість і не повільніше за 1/10)
       fv.playbackRate = Math.max(0.1, Math.min(1, 0.9 * 1000 / 30 / Math.max(detMs, 1)));
       fv.requestVideoFrameCallback(onFrame);
     };
@@ -412,6 +389,7 @@ function scanByPlaying(fv, dur, samples, show) {
 async function processFile(file) {
   if (!state.detector || !state.recognizer) return;
   if (state.looping) stopCamera();
+  state.detector.reset();
   const fv = document.createElement("video");
   fv.muted = true; fv.playsInline = true; fv.preload = "auto";
   fv.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none";
@@ -434,7 +412,6 @@ async function processFile(file) {
   setStatus(`Обробка відео: ${n} кадрів…`);
   const samples = [];
   state.busy = true;
-  const t0 = performance.now();
   const show = (det, t) => {
     vctx.drawImage(state.detector.canvas, 0, 0, view.width, view.height);
     drawSkeleton(vctx, view.width, det);
@@ -445,7 +422,6 @@ async function processFile(file) {
     if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
       await scanByPlaying(fv, dur, samples, show);
     } else {
-      // запасний шлях (старі браузери): перехід до кожного кадру -- повільно на телефонах
       for (let i = 0; i < n; i++) {
         fv.currentTime = Math.min(i / 30 + 1 / 60, fv.duration);
         await once(fv, "seeked");
@@ -461,29 +437,22 @@ async function processFile(file) {
     fv.remove();
     URL.revokeObjectURL(fv.src);
   }
-  console.log(`відео ${dur.toFixed(1)} с: ${samples.length} кадрів оброблено за ${((performance.now() - t0) / 1000).toFixed(1)} с`);
   await recognize(samples, "відео: " + file.name);
 }
-
-// ---------------------------------------------------------------------------
-// Розпізнавання запису
-// ---------------------------------------------------------------------------
 
 async function recognize(samples, source) {
   const rows = resampleTo30fps(samples).slice(0, MAX_FRAMES);
   if (rows.length < MIN_FRAMES) { setStatus("Запис закороткий — потрібно хоча б пів секунди.", true); return; }
   const handFrames = rows.filter((r) => r[33 * 3 + 2] > 0 || r[54 * 3 + 2] > 0).length;
   const thr = thresholds();
-  const raw = rowsToRaw(rows);
-  if (handFrames >= rows.length * 0.3) { state.adapter.add(raw); renderCalib(); } // поточний запис -- теж дані про людину
   let res, meta, note = "";
   const t0 = performance.now();
   if (state.mode === "online") {
     setStatus("Надсилаю точки на сервер…");
     try {
-      const r = await recognizeOnline(serverBase($("serverUrl").value), rows, thr, state.adapter);
+      const r = await recognizeOnline(serverBase($("serverUrl").value), rows, thr);
       res = { sure: r.sure, maybe: r.maybe, top: r.top, sentence: r.sentence, sentenceNote: r.sentence_note };
-      meta = `онлайн · ансамбль ${r.models} · ${r.llm || "без мовної моделі"}`;
+      meta = `онлайн · ансамбль ${r.models}` + (r.composer ? ` · ${r.composer}` : "");
     } catch (e) {
       console.warn(e);
       note = "Сервер недоступний — показано офлайн-результат. ";
@@ -491,7 +460,7 @@ async function recognize(samples, source) {
   }
   if (!res) {
     setStatus("Розпізнаю на телефоні…");
-    const probs = await state.recognizer.predictRaw(raw, state.adapter);
+    const probs = await state.recognizer.predictRaw(rowsToRaw(rows));
     res = summarize(state.recognizer.cfg.vocab, probs, thr.sure, thr.maybe);
     meta = "офлайн · на телефоні";
   }
@@ -560,10 +529,6 @@ function renderHistory() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Старт
-// ---------------------------------------------------------------------------
-
 $("btnCamera").addEventListener("click", () => (state.stream ? stopCamera() : startCamera()));
 $("btnFlip").addEventListener("click", () => flipCamera());
 $("btnRecord").addEventListener("click", () => {
@@ -579,7 +544,6 @@ $("kindLive").addEventListener("click", () => setKind("live"));
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
   const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.register("sw.js").catch((e) => console.warn("Service worker:", e));
-  // з'явилась нова версія (новий sw.js) -- перезавантажити один раз, щоб працював новий код
   navigator.serviceWorker.addEventListener("controllerchange", () => {
     if (hadController && !sessionStorage.getItem("uzhm.reloaded")) {
       sessionStorage.setItem("uzhm.reloaded", "1");
@@ -592,15 +556,12 @@ if ("serviceWorker" in navigator && (location.protocol === "https:" || location.
   try {
     const [rec, det] = await Promise.all([Recognizer.create(), Detector.create()]);
     state.recognizer = rec; state.detector = det;
-    state.adapter = new PersonAdapter(rec.cfg);
     initSettings(rec.cfg);
     setMode(store.get("mode", "offline"));
     setKind(store.get("kind", "clip"));
-    renderCalib();
     $("buildInfo").textContent = `Модель: ${rec.cfg.model_desc}, ${rec.cfg.vocab.length} слів · детектор: ${det.delegate}`;
     setStatus("Готово. Увімкніть камеру або виберіть відео.");
     if (state.stream) $("btnRecord").disabled = false;
-    window.__uzhm = { state, ready: true }; // для автотестів
   } catch (e) {
     console.error(e);
     setStatus("Не вдалося завантажити моделі: " + e.message, true);
